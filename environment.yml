@@ -1,0 +1,11 @@
+name: ai-voice-assistant-windows
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - tk
+  - pip:
+      - -r requirements.txt
+
