@@ -10,6 +10,7 @@ An AI-powered desktop assistant for Windows that chats, understands intents, and
 - Local actions: open Windows apps from chat (e.g., "open chrome") with whitelist fallback
 - App index (SQLite): fast registry scan, background refresh, fuzzy suggestions + confirmation
 - AI intent routing: classifies ambiguous messages (open app vs normal chat) before acting
+- Voice input: mic button with local Whisper (offline) or OpenAI STT (cloud)
 
 ## Requirements
 
@@ -64,6 +65,12 @@ Alternatively, use the PowerShell helper: `./scripts/run.ps1`
   - `PPLX_TEMPERATURE` (default: `0.2`)
   - `PPLX_MAX_TOKENS` (optional)
   - `PPLX_SYSTEM_PROMPT` (default provided by app)
+  - Speech (voice):
+    - `STT_PROVIDER` = `local` (default) or `openai`
+    - `WHISPER_MODEL` = `tiny.en`, `base.en`, `small.en` (local)
+    - `WHISPER_COMPUTE_TYPE` = `int8` (default), `int8_float16`, `float16`, `float32`
+    - `STT_AUTO_SEND` = `true`/`false` (auto-send transcriptions)
+    - `OPENAI_API_KEY` (required if `STT_PROVIDER=openai`)
 
 ## Data Locations
 

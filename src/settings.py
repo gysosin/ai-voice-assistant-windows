@@ -31,6 +31,17 @@ class AppSettings:
     temperature: float = 0.2
     max_tokens: Optional[int] = None
     system_prompt: str = ""
+    # Speech settings
+    stt_provider: str = "local"  # local | openai
+    whisper_model: str = "base.en"
+    whisper_compute_type: str = "int8"
+    stt_auto_send: bool = False
+    # Wake word
+    wake_mode: str = "off"  # off | phrase
+    wake_phrase: str = "hey sam"
+    wake_debug: bool = False
+    voice_lock_enabled: bool = False
+    voice_lock_threshold: float = 0.75
 
     @staticmethod
     def load(prefer_config: bool = True) -> "AppSettings":
@@ -49,6 +60,21 @@ class AppSettings:
             "PPLX_SYSTEM_PROMPT",
             "You are a helpful Windows desktop assistant. Be concise and accurate.",
         )
+        # Speech env
+        stt_provider = os.getenv("STT_PROVIDER", "local").lower()
+        whisper_model = os.getenv("WHISPER_MODEL", "base.en")
+        whisper_compute_type = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+        stt_auto_send_env = os.getenv("STT_AUTO_SEND", "false").strip().lower()
+        stt_auto_send = stt_auto_send_env in ("1", "true", "yes", "y", "on")
+        wake_mode = os.getenv("WAKE_MODE", "off").lower()
+        wake_phrase = os.getenv("WAKE_PHRASE", "hey sam")
+        wake_debug_env = os.getenv("WAKE_DEBUG", "false").strip().lower()
+        wake_debug = wake_debug_env in ("1", "true", "yes", "y", "on")
+        voice_lock_enabled = (os.getenv("VOICE_LOCK_ENABLED", "false").strip().lower() in ("1","true","yes","y","on"))
+        try:
+            voice_lock_threshold = float(os.getenv("VOICE_LOCK_THRESHOLD", "0.75"))
+        except ValueError:
+            voice_lock_threshold = 0.75
 
         try:
             temperature = float(temp_env) if temp_env not in (None, "") else 0.2
@@ -87,6 +113,38 @@ class AppSettings:
                 sp = data.get("system_prompt")
                 if sp not in (None, ""):
                     system_prompt = sp
+                # Speech
+                pv = data.get("stt_provider")
+                if pv not in (None, ""):
+                    stt_provider = str(pv).lower()
+                wm = data.get("whisper_model")
+                if wm not in (None, ""):
+                    whisper_model = str(wm)
+                wct = data.get("whisper_compute_type")
+                if wct not in (None, ""):
+                    whisper_compute_type = str(wct)
+                asv = data.get("stt_auto_send")
+                if asv is not None:
+                    stt_auto_send = bool(asv)
+                # Wake
+                wm = data.get("wake_mode")
+                if wm not in (None, ""):
+                    wake_mode = str(wm).lower()
+                wp = data.get("wake_phrase")
+                if wp not in (None, ""):
+                    wake_phrase = str(wp)
+                wd = data.get("wake_debug")
+                if wd is not None:
+                    wake_debug = bool(wd)
+                vle = data.get("voice_lock_enabled")
+                if vle is not None:
+                    voice_lock_enabled = bool(vle)
+                vlt = data.get("voice_lock_threshold")
+                try:
+                    if vlt not in (None, ""):
+                        voice_lock_threshold = float(vlt)
+                except (TypeError, ValueError):
+                    pass
         except Exception:
             # If config is malformed, fall back to env/defaults
             pass
@@ -97,6 +155,15 @@ class AppSettings:
             temperature=temperature,
             max_tokens=max_tokens,
             system_prompt=system_prompt,
+            stt_provider=stt_provider,
+            whisper_model=whisper_model,
+            whisper_compute_type=whisper_compute_type,
+            stt_auto_send=stt_auto_send,
+            wake_mode=wake_mode,
+            wake_phrase=wake_phrase,
+            wake_debug=wake_debug,
+            voice_lock_enabled=voice_lock_enabled,
+            voice_lock_threshold=voice_lock_threshold,
         )
 
     def save(self) -> None:

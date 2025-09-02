@@ -4,7 +4,9 @@ import tkinter as tk
 from tkinter import scrolledtext, messagebox
 from tkinter import ttk
 import re
+import numpy as np
 from typing import Any, Dict, List, Optional
+import time
 
 from dotenv import load_dotenv
 
@@ -13,6 +15,12 @@ from .settings import AppSettings
 from .actions import open_app
 from .actions import open_path
 from . import app_index
+from .speech import SpeechRecognizer, SpeechConfig
+from .speech import LocalWhisperTranscriber
+from .voiceprint import compute_embedding as vp_compute
+from .voiceprint import cosine_sim as vp_cosine
+from .voiceprint import load_voiceprint as vp_load
+from .voiceprint import save_voiceprint as vp_save
 
 
 APP_TITLE = "Perplexity Chat (Windows)"
@@ -31,10 +39,15 @@ class ChatApp(tk.Tk):
         self.settings = AppSettings.load()
         self.index_count = 0
         self.pending_action: Optional[Dict[str, Any]] = None
+        self.speech: Optional[SpeechRecognizer] = None
+        self._wake_thread: Optional[threading.Thread] = None
+        self._wake_stop: bool = False
+        self._voiceprint = vp_load()
 
         self._build_ui()
         self._init_client()
         self._init_indexer()
+        self._init_wake_listener()
         self._append_system_note(
             "Welcome! Type a message and press Enter or Send."
         )
@@ -45,6 +58,7 @@ class ChatApp(tk.Tk):
         settings_menu = tk.Menu(menubar, tearoff=0)
         settings_menu.add_command(label="Preferences...", command=self._open_settings)
         settings_menu.add_command(label="Refresh Apps Index", command=self._refresh_index_async)
+        settings_menu.add_command(label="Train Wake Voice...", command=self._open_voice_training)
         menubar.add_cascade(label="Settings", menu=settings_menu)
         self.config(menu=menubar)
 
@@ -63,6 +77,13 @@ class ChatApp(tk.Tk):
 
         self.send_btn = tk.Button(input_frame, text="Send", command=self._on_send)
         self.send_btn.pack(side=tk.LEFT, padx=(8, 0))
+
+        self.mic_btn = tk.Button(input_frame, text="🎤", width=3, command=self._on_mic_toggle)
+        self.mic_btn.pack(side=tk.LEFT, padx=(8, 0))
+        try:
+            self.mic_btn.configure(text="Mic")
+        except Exception:
+            pass
 
         # Status bar
         self.status_var = tk.StringVar(value="Ready")
@@ -271,6 +292,180 @@ class ChatApp(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
         return True
 
+    # --- Speech ---
+    def _ensure_speech(self) -> None:
+        if self.speech is None:
+            cfg = SpeechConfig(
+                provider=self.settings.stt_provider,
+                whisper_model=self.settings.whisper_model,
+                whisper_compute_type=self.settings.whisper_compute_type,
+                openai_api_key=os.getenv("OPENAI_API_KEY"),
+            )
+            self.speech = SpeechRecognizer(cfg)
+
+    def _on_mic_toggle(self) -> None:
+        try:
+            self._ensure_speech()
+            assert self.speech is not None
+            if self.speech.recorder.is_recording():
+                # Stop and transcribe in background
+                self.mic_btn.configure(state=tk.DISABLED)
+                self.status_var.set("Transcribing...")
+
+                def work() -> None:
+                    try:
+                        text = self.speech.transcribe_stop()
+                    except Exception as e:
+                        self.after(0, lambda: self._append_system_note(f"STT error: {e}"))
+                        self.after(0, lambda: self._reset_mic_idle())
+                        return
+                    if text:
+                        self.after(0, lambda t=text: self._handle_transcript(t))
+                    else:
+                        self.after(0, lambda: self._append_system_note("(No speech detected)"))
+                    self.after(0, lambda: self._reset_mic_idle())
+
+                threading.Thread(target=work, daemon=True).start()
+            else:
+                # Start recording
+                self.speech.start()
+                self.mic_btn.configure(relief=tk.SUNKEN)
+                self.status_var.set("Listening... click mic to stop")
+        except Exception as e:
+            self._append_system_note(f"Mic error: {e}")
+            self._reset_mic_idle()
+
+    def _reset_mic_idle(self) -> None:
+        self.mic_btn.configure(state=tk.NORMAL, relief=tk.RAISED)
+        self.status_var.set("Ready")
+
+    def _handle_transcript(self, text: str) -> None:
+        # Prefer AI intent path for voice input; falls back to normal chat
+        heard = text.strip()
+        if not heard:
+            return
+        # Show what we heard (concise)
+        self._append_system_note(f"Heard: '{heard}'")
+
+        # Try AI classifier first (async). It will route to open app or normal chat.
+        if self._maybe_handle_ai_intent_async(heard):
+            return
+
+        # If no client available, fallback to local command, else put into input box
+        if self._maybe_handle_local_command(heard):
+            return
+
+        # No AI and no local action: copy into input box so user can send/edit
+        self.input_var.set(heard)
+
+    # --- Wake listener ---
+    def _init_wake_listener(self) -> None:
+        self._stop_wake_listener()
+        if getattr(self.settings, "wake_mode", "off") == "phrase":
+            if getattr(self.settings, "wake_debug", False):
+                self._append_system_note(
+                    f"Wake: listening for '{self.settings.wake_phrase}' (debug on)."
+                )
+            else:
+                self._append_system_note(
+                    f"Wake: listening for '{self.settings.wake_phrase}'."
+                )
+            self._start_wake_listener()
+
+    def _start_wake_listener(self) -> None:
+        if self._wake_thread and self._wake_thread.is_alive():
+            return
+        self._wake_stop = False
+
+        def loop() -> None:
+            tiny = None
+            phrase = (self.settings.wake_phrase or "hey sam").lower().strip()
+            last_note = 0.0
+            last_debug = 0.0
+            while not self._wake_stop:
+                try:
+                    # Avoid conflict with manual recording
+                    if self.speech and self.speech.recorder.is_recording():
+                        time.sleep(0.3)
+                        continue
+                    # Lazy init speech and tiny wake transcriber
+                    self._ensure_speech()
+                    if tiny is None:
+                        if getattr(self.settings, "wake_debug", False):
+                            self.after(0, lambda: self._append_system_note("Wake: loading tiny.en model..."))
+                        tiny = LocalWhisperTranscriber(model_name="tiny.en", compute_type="int8")
+                        if getattr(self.settings, "wake_debug", False):
+                            self.after(0, lambda: self._append_system_note("Wake: tiny.en model ready."))
+                    # Capture short window
+                    audio, sr = self.speech.record_seconds(1.2)
+                    if audio.size == 0:
+                        if getattr(self.settings, "wake_debug", False):
+                            now = time.time()
+                            if now - last_debug > 1.5:
+                                self.after(0, lambda: self._append_system_note("Wake: captured 0 samples (silence or device issue)."))
+                                last_debug = now
+                        time.sleep(0.2)
+                        continue
+                    tx = tiny.transcribe(audio, sr).lower()
+                    if not tx:
+                        continue
+                    if getattr(self.settings, "wake_debug", False):
+                        now = time.time()
+                        if now - last_debug > 1.5:
+                            snippet = (tx[:80] + "...") if len(tx) > 80 else tx
+                            self.after(0, lambda s=snippet: self._append_system_note(f"Wake heard: '{s}'"))
+                            last_debug = now
+                    # Simple phrase check
+                    if phrase in tx or tx.startswith(phrase.split()[0]):
+                        now = time.time()
+                        if now - last_note > 2.0:
+                            self.after(0, lambda: self._append_system_note(f"Heard '{self.settings.wake_phrase}'. Listening..."))
+                            last_note = now
+                        # If voice lock is enabled and we have a voiceprint, gate by similarity
+                        if getattr(self.settings, "voice_lock_enabled", False) and self._voiceprint is not None:
+                            try:
+                                emb = vp_compute(audio, sr)
+                                score = vp_cosine(emb, self._voiceprint)
+                                threshold = float(getattr(self.settings, "voice_lock_threshold", 0.75))
+                                if getattr(self.settings, "wake_debug", False):
+                                    self.after(0, lambda s=score: self._append_system_note(f"Wake: voice match score={s:0.2f}"))
+                                if score < threshold:
+                                    self.after(0, lambda: self._append_system_note("Wake: voice did not match; ignoring."))
+                                    time.sleep(0.3)
+                                    continue
+                            except Exception as e:
+                                if getattr(self.settings, "wake_debug", False):
+                                    self.after(0, lambda: self._append_system_note(f"Wake: voice match error: {e}"))
+                        # Record command window
+                        cmd_audio, sr2 = self.speech.record_seconds(4.0)
+                        if cmd_audio.size:
+                            try:
+                                text = self.speech.transcribe_array(cmd_audio, sr2)
+                            except Exception as e:
+                                self.after(0, lambda: self._append_system_note(f"STT error: {e}"))
+                                continue
+                            if text:
+                                self.after(0, lambda t=text: self._handle_transcript(t))
+                            # Always indicate end of listening window
+                            self.after(0, lambda: self._append_system_note("Stopped listening."))
+                        else:
+                            self.after(0, lambda: self._append_system_note("Listening window ended (no speech)."))
+                    # Pace loop
+                    time.sleep(0.1)
+                except Exception as e:
+                    if getattr(self.settings, "wake_debug", False):
+                        self.after(0, lambda: self._append_system_note(f"Wake error: {e}"))
+                    time.sleep(0.5)
+
+        self._wake_thread = threading.Thread(target=loop, daemon=True)
+        self._wake_thread.start()
+
+    def _stop_wake_listener(self) -> None:
+        self._wake_stop = True
+        if self._wake_thread and self._wake_thread.is_alive():
+            # Do not join to avoid blocking UI; thread is daemon
+            pass
+
     def _prompt_confirmation_from_suggestions(
         self, suggestions: List[tuple], original_query: str
     ) -> None:
@@ -330,6 +525,78 @@ class ChatApp(tk.Tk):
             self.pending_action = None
             return True
         return False
+
+    def _open_voice_training(self) -> None:
+        dlg = tk.Toplevel(self)
+        dlg.title("Train Wake Voice")
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.geometry("520x360")
+
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack(fill=tk.BOTH, expand=True)
+
+        instructions = (
+            "We will record a few short samples of you saying the wake phrase\n"
+            f"'{getattr(self.settings, 'wake_phrase', 'hey sam')}'.\n"
+            "Click 'Record Sample' and say the phrase clearly. Aim for 2 seconds."
+        )
+        ttk.Label(frm, text=instructions, justify=tk.LEFT).grid(row=0, column=0, columnspan=3, sticky=tk.W)
+
+        count_var = tk.StringVar(value="Samples: 0/3")
+        ttk.Label(frm, textvariable=count_var).grid(row=1, column=0, sticky=tk.W, pady=(8,0))
+
+        samples: list[tuple] = []  # (audio, sr)
+
+        def do_record():
+            try:
+                self._ensure_speech()
+                # Pause wake listener to avoid device conflicts
+                self._stop_wake_listener()
+                audio, sr = self.speech.record_seconds(2.0)
+                if audio.size == 0:
+                    messagebox.showwarning("No audio", "Didn't capture audio. Try again.")
+                    # Resume listener if applicable
+                    self._init_wake_listener()
+                    return
+                samples.append((audio, sr))
+                count_var.set(f"Samples: {len(samples)}/3")
+                # Resume listener if applicable
+                self._init_wake_listener()
+            except Exception as e:
+                messagebox.showerror("Record error", str(e))
+
+        def do_reset():
+            samples.clear()
+            count_var.set("Samples: 0/3")
+
+        def do_save():
+            if len(samples) < 3:
+                if not messagebox.askyesno("Few samples", "Fewer than 3 samples. Save anyway?"):
+                    return
+            try:
+                embs = [vp_compute(a, sr) for a, sr in samples]
+                if not embs:
+                    messagebox.showwarning("No samples", "Please record at least one sample.")
+                    return
+                emb = np.mean(np.stack(embs, axis=0), axis=0)
+                # Normalize and save
+                from .voiceprint import _l2norm as _vp_norm  # type: ignore
+                emb = _vp_norm(emb)
+                vp_save(emb)
+                self._voiceprint = emb
+                messagebox.showinfo("Saved", "Voiceprint trained and saved.")
+                dlg.destroy()
+            except Exception as e:
+                messagebox.showerror("Save error", str(e))
+
+        ttk.Button(frm, text="Record Sample", command=do_record).grid(row=2, column=0, sticky=tk.W, pady=(8,0))
+        ttk.Button(frm, text="Reset", command=do_reset).grid(row=2, column=1, sticky=tk.W, padx=(8,0), pady=(8,0))
+        ttk.Button(frm, text="Save", command=do_save).grid(row=2, column=2, sticky=tk.E, pady=(8,0))
+
+        frm.columnconfigure(0, weight=1)
+        frm.columnconfigure(1, weight=1)
+        frm.columnconfigure(2, weight=1)
 
     def _open_settings(self) -> None:
         dlg = tk.Toplevel(self)
@@ -450,6 +717,103 @@ class ChatApp(tk.Tk):
         ttk.Button(btns, text="Reset to .env", command=_on_reset_env).pack(side=tk.LEFT)
         ttk.Button(btns, text="Cancel", command=_on_cancel).pack(side=tk.RIGHT)
         ttk.Button(btns, text="Save", command=_on_save).pack(side=tk.RIGHT, padx=(8, 8))
+
+        # Voice / Wake Controls (basic)
+        voice_row = 6
+        ttk.Separator(frm).grid(row=voice_row, column=0, columnspan=3, sticky=tk.EW, pady=(12, 8))
+        ttk.Label(frm, text="Wake Mode (Off/Phrase)").grid(row=voice_row + 1, column=0, sticky=tk.W)
+        wake_mode_var = tk.StringVar(value=getattr(self.settings, "wake_mode", "off"))
+        wake_mode_entry = ttk.Entry(frm, textvariable=wake_mode_var)
+        wake_mode_entry.grid(row=voice_row + 1, column=1, columnspan=2, sticky=tk.EW, padx=(8, 0))
+
+        ttk.Label(frm, text="Wake Phrase").grid(row=voice_row + 2, column=0, sticky=tk.W, pady=(8, 0))
+        wake_phrase_var = tk.StringVar(value=getattr(self.settings, "wake_phrase", "hey sam"))
+        wake_phrase_entry = ttk.Entry(frm, textvariable=wake_phrase_var)
+        wake_phrase_entry.grid(row=voice_row + 2, column=1, columnspan=2, sticky=tk.EW, padx=(8, 0), pady=(8, 0))
+
+        wake_debug_var = tk.BooleanVar(value=getattr(self.settings, "wake_debug", False))
+        ttk.Checkbutton(frm, text="Enable wake debug logs", variable=wake_debug_var).grid(
+            row=voice_row + 3, column=1, sticky=tk.W, pady=(4, 0)
+        )
+
+        # Voice lock
+        voice_lock_var = tk.BooleanVar(value=getattr(self.settings, "voice_lock_enabled", False))
+        ttk.Checkbutton(frm, text="Enable voice lock (respond only to my voice)", variable=voice_lock_var).grid(
+            row=voice_row + 4, column=0, columnspan=3, sticky=tk.W, pady=(8, 0)
+        )
+        ttk.Label(frm, text="Voice lock threshold (0.0-1.0)").grid(row=voice_row + 5, column=0, sticky=tk.W, pady=(4, 0))
+        voice_thresh_var = tk.StringVar(value=str(getattr(self.settings, "voice_lock_threshold", 0.75)))
+        ttk.Entry(frm, textvariable=voice_thresh_var).grid(row=voice_row + 5, column=1, sticky=tk.EW, padx=(8,0), pady=(4,0))
+        ttk.Button(frm, text="Train Wake Voice...", command=self._open_voice_training).grid(row=voice_row + 5, column=2, sticky=tk.E, padx=(8,0))
+
+        # Update save handler to include wake settings
+        old_on_save = _on_save
+        def _on_save():
+            # Call previous save to handle basic fields
+            api_key = api_var.get().strip() or None
+            model = model_var.get().strip() or "llama-3.1-mini"
+            try:
+                temperature = (
+                    float(temp_var.get().strip()) if temp_var.get().strip() else 0.2
+                )
+            except ValueError:
+                messagebox.showerror(
+                    "Invalid Input", "Temperature must be a number between 0.0 and 1.0"
+                )
+                return
+            if not (0.0 <= temperature <= 1.0):
+                messagebox.showerror(
+                    "Invalid Input", "Temperature must be between 0.0 and 1.0"
+                )
+                return
+            max_tokens_str = max_var.get().strip()
+            if max_tokens_str:
+                try:
+                    max_tokens = int(max_tokens_str)
+                except ValueError:
+                    messagebox.showerror(
+                        "Invalid Input", "Max tokens must be an integer or blank"
+                    )
+                    return
+            else:
+                max_tokens = None
+            system_prompt = sys_txt.get("1.0", tk.END).strip()
+
+            self.settings.api_key = api_key
+            self.settings.model = model
+            self.settings.temperature = temperature
+            self.settings.max_tokens = max_tokens
+            self.settings.system_prompt = system_prompt
+            # Wake settings
+            self.settings.wake_mode = (wake_mode_var.get().strip().lower() or "off")
+            self.settings.wake_phrase = (wake_phrase_var.get().strip() or "hey sam")
+            self.settings.wake_debug = bool(wake_debug_var.get())
+            # Voice lock settings
+            self.settings.voice_lock_enabled = bool(voice_lock_var.get())
+            try:
+                self.settings.voice_lock_threshold = float(voice_thresh_var.get().strip())
+            except ValueError:
+                messagebox.showerror("Invalid Input", "Voice lock threshold must be a number between 0.0 and 1.0")
+                return
+            try:
+                self.settings.save()
+            except Exception as e:
+                messagebox.showerror("Save Error", f"Could not save settings: {e}")
+                return
+            try:
+                self.client = PerplexityClient(api_key=api_key, model=model)
+                self.status_var.set("Settings saved. Ready")
+            except Exception as e:
+                messagebox.showerror("Configuration Error", str(e))
+                self.status_var.set("Missing or invalid API key.")
+            dlg.destroy()
+            # Restart wake listener if configuration changed
+            self._init_wake_listener()
+
+        # Replace the button command with new _on_save
+        for child in btns.winfo_children():
+            if isinstance(child, ttk.Button) and child.cget("text") == "Save":
+                child.configure(command=_on_save)
 
         # Grid weights
         frm.columnconfigure(1, weight=1)
